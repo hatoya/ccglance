@@ -78,12 +78,17 @@ Claude Code lifecycle hooks (SessionStart / UserPromptSubmit / PreToolUse / Post
 
 When a session goes idle, its row icon shows the pull-request state of the session's branch — open (green), draft (gray), merged (purple), or closed (red) — with a `PR #n` tooltip. An open PR that GitHub reports as conflicting turns orange instead, so PRs that need a manual merge stand out. The hook fetches this via the [gh CLI](https://cli.github.com) (`gh pr view`) in a detached child process on `Stop`/`SessionStart` and right after PR-mutating tool calls (`gh pr create/merge/…`, the GitHub MCP equivalents), so nothing blocks Claude Code and the app itself never touches the network. If `gh` isn't installed or the branch has no PR, the plain idle dot is shown instead. While a session stays idle the app keeps the state fresh on its own — every 15 seconds for the first 30 minutes after the last hook event, then every 60 seconds — so merges or closes done on GitHub show up without touching the panel; **Refresh session names** in the right-click menu forces an immediate re-fetch. Dismissing a PR chip in Claude Desktop (its `×` button) hides the icon here too — the app reads the dismissal straight from the Desktop session store it already watches for session names, so the row falls back to the plain idle dot within a couple of seconds, and stays that way until the session opens another PR.
 
+### Claude project threads
+
+Sessions that a Claude project thread starts on this Mac (through Remote Control) show up like any other session, grouped under the folder they run in. Claude Desktop gives every such session the same `Local session (from a project)` title and the thread's own title is never written to the Mac, so the row is named after the message that opened the thread instead; a title Claude Desktop generates later replaces it. Threads that run in the cloud never touch this Mac's hooks and are not shown.
+
 ### Supported surfaces
 
 | Surface | Supported |
 | --- | --- |
 | Claude Code CLI | ✅ |
 | Claude Code Desktop (Code tab) | ✅ |
+| Claude project threads running on this Mac | ✅ |
 | Claude Desktop (Chat) / Cowork | ❌ (no hooks support) |
 
 Permission detection relies on the CLI's permission notification. In the Desktop app, in-app prompts don't fire the hook, so the row keeps showing the tool name instead.

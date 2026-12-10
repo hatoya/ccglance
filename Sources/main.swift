@@ -37,6 +37,10 @@ struct HostInfo: Codable {
     var tty: String?             // "/dev/ttysNNN" (captured for Terminal.app only)
 }
 
+struct ProjectThread: Codable {
+    var threadId: String?   // id of the thread's opening message, from the transcript relay
+}
+
 struct SessionState: Codable {
     var sessionId: String
     var project: String?
@@ -58,6 +62,17 @@ struct SessionState: Codable {
     var permissionMode: String?  // "plan" | "acceptEdits" | … (optional: older files lack it)
     var planApprovedAt: Double?  // set when the user approves a plan, cleared when a new plan cycle starts (optional: older hooks lack it)
     var parentSessionId: String?  // session that started this one in Claude Desktop (side session / task card); resolved by the app, not the hook
+    var projectThread: ProjectThread?  // set when a Claude project thread started the session (optional: older files lack it)
+
+    /// Claude Desktop gives every project-thread session this same title
+    /// until it generates a real one, which often never happens — it names
+    /// nothing, so it counts as no title. Mirrors the hook's constant.
+    static let projectThreadPlaceholder = "Local session (from a project)"
+
+    var hasTitle: Bool {
+        guard let title, !title.isEmpty else { return false }
+        return title != Self.projectThreadPlaceholder
+    }
 }
 
 enum StateStore {
@@ -172,6 +187,7 @@ enum StateStore {
         var title: String?
         var dismissedPRs: [String]?   // PR urls
         var parentSessionId: String?  // resolved CLI id of the spawning session (desktopInfo results only)
+        var projectThread = false     // remoteControlSpawn.projectThreadChild: started from a Claude project thread
     }
 
     /// Store-side identity of one file: its own Desktop id ("local_<uuid>")
@@ -209,7 +225,11 @@ enum StateStore {
         var info = DesktopInfo()
         if let raw = obj["title"] as? String {
             let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !title.isEmpty { info.title = title }
+            if !title.isEmpty, title != SessionState.projectThreadPlaceholder { info.title = title }
+        }
+        if let spawn = obj["remoteControlSpawn"] as? [String: Any],
+           (spawn["projectThreadChild"] as? Bool) == true {
+            info.projectThread = true
         }
         // Closing a PR chip in Claude Desktop sets dismissed:true on its entry.
         // Keyed by url, not number: one session can move between repos, and the
@@ -252,6 +272,7 @@ enum StateStore {
         var titles: [String: (value: String, mtime: Date)] = [:]
         var dismissed: [String: (value: [String], mtime: Date)] = [:]
         var parents: [String: (value: String, mtime: Date)] = [:]   // CLI id → parent's Desktop id
+        var projectThreads = Set<String>()
         var idsByLocalId: [String: [String]] = [:]
         // Rebuilt from scratch each walk so deleted files drop out
         var nextCache: [String: StoreFileEntry] = [:]
@@ -290,6 +311,7 @@ enum StateStore {
                         idsByLocalId[local, default: []] += entry.ids
                     }
                     for id in entry.ids where sessionIds.contains(id) {
+                        if entry.info.projectThread { projectThreads.insert(id) }
                         if let title = entry.info.title, titles[id] == nil || mtime > titles[id]!.mtime {
                             titles[id] = (title, mtime)
                         }
@@ -307,6 +329,7 @@ enum StateStore {
         var result: [String: DesktopInfo] = [:]
         for (id, entry) in titles { result[id, default: DesktopInfo()].title = entry.value }
         for (id, entry) in dismissed { result[id, default: DesktopInfo()].dismissedPRs = entry.value }
+        for id in projectThreads { result[id, default: DesktopInfo()].projectThread = true }
         // A parent the hooks don't track (closed, pruned, CLI-less) leaves the
         // child unresolved — it simply stays a top-level row
         for (id, entry) in parents {
@@ -346,7 +369,7 @@ enum StateStore {
             let ids = Set(sessions.map { $0.sessionId })
             let targets = Set(sessions
                 .filter {
-                    $0.pr != nil || $0.title?.isEmpty != false
+                    $0.pr != nil || !$0.hasTitle
                         || ($0.host?.bundleId == HostJumper.claudeDesktopBundleId
                             && !($0.parentSessionId.map(ids.contains) ?? false))
                 }
@@ -410,6 +433,12 @@ enum StateStore {
             }
             if let parent = found.parentSessionId, obj["parentSessionId"] as? String != parent {
                 obj["parentSessionId"] = parent
+                changed = true
+            }
+            // Only marks the session; the hook fills in the thread id (and
+            // re-marks from the store itself, so a lost write heals)
+            if found.projectThread, !(obj["projectThread"] is [String: Any]) {
+                obj["projectThread"] = [String: Any]()
                 changed = true
             }
             // The store is authoritative: an emptied list clears the field, so
@@ -1177,10 +1206,14 @@ final class SessionRowView: NSView {
         // still being generated (fresh session) show a placeholder instead
         // of the raw id; fall back to the id once the grace period passes.
         let name: String
-        if s.title?.isEmpty == false {
+        if s.hasTitle {
             name = s.title!
         } else if let created = s.createdAt, now - created < 30 {
             name = "New session…"
+        } else if s.projectThread != nil {
+            // The thread's opening message names the row once the hook has
+            // seen it in the transcript
+            name = "Project thread"
         } else {
             name = "Session " + String(s.sessionId.prefix(8))
         }
@@ -1953,7 +1986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // so sessions that never get a title stop triggering the store walk.
         if tickCount % 20 == 0, !isRefreshingUntitled {
             let untitled = Set(sessions.compactMap { s -> String? in
-                guard s.title?.isEmpty != false,
+                guard !s.hasTitle,
                       let created = s.createdAt, now - created < 300 else { return nil }
                 return s.sessionId
             })
