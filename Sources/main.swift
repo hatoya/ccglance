@@ -37,6 +37,10 @@ struct HostInfo: Codable {
     var tty: String?             // "/dev/ttysNNN" (captured for Terminal.app only)
 }
 
+struct ProjectThread: Codable {
+    var threadId: String?   // id of the thread's opening message, from the transcript relay
+}
+
 struct SessionState: Codable {
     var sessionId: String
     var project: String?
@@ -58,6 +62,17 @@ struct SessionState: Codable {
     var permissionMode: String?  // "plan" | "acceptEdits" | … (optional: older files lack it)
     var planApprovedAt: Double?  // set when the user approves a plan, cleared when a new plan cycle starts (optional: older hooks lack it)
     var parentSessionId: String?  // session that started this one in Claude Desktop (side session / task card); resolved by the app, not the hook
+    var projectThread: ProjectThread?  // set when a Claude project thread started the session (optional: older files lack it)
+
+    /// Claude Desktop gives every project-thread session this same title
+    /// until it generates a real one, which often never happens — it names
+    /// nothing, so it counts as no title. Mirrors the hook's constant.
+    static let projectThreadPlaceholder = "Local session (from a project)"
+
+    var hasTitle: Bool {
+        guard let title, !title.isEmpty else { return false }
+        return title != Self.projectThreadPlaceholder
+    }
 }
 
 enum StateStore {
@@ -172,6 +187,7 @@ enum StateStore {
         var title: String?
         var dismissedPRs: [String]?   // PR urls
         var parentSessionId: String?  // resolved CLI id of the spawning session (desktopInfo results only)
+        var projectThread = false     // remoteControlSpawn.projectThreadChild: started from a Claude project thread
     }
 
     /// Store-side identity of one file: its own Desktop id ("local_<uuid>")
@@ -209,7 +225,11 @@ enum StateStore {
         var info = DesktopInfo()
         if let raw = obj["title"] as? String {
             let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !title.isEmpty { info.title = title }
+            if !title.isEmpty, title != SessionState.projectThreadPlaceholder { info.title = title }
+        }
+        if let spawn = obj["remoteControlSpawn"] as? [String: Any],
+           (spawn["projectThreadChild"] as? Bool) == true {
+            info.projectThread = true
         }
         // Closing a PR chip in Claude Desktop sets dismissed:true on its entry.
         // Keyed by url, not number: one session can move between repos, and the
@@ -252,6 +272,7 @@ enum StateStore {
         var titles: [String: (value: String, mtime: Date)] = [:]
         var dismissed: [String: (value: [String], mtime: Date)] = [:]
         var parents: [String: (value: String, mtime: Date)] = [:]   // CLI id → parent's Desktop id
+        var projectThreads = Set<String>()
         var idsByLocalId: [String: [String]] = [:]
         // Rebuilt from scratch each walk so deleted files drop out
         var nextCache: [String: StoreFileEntry] = [:]
@@ -290,6 +311,7 @@ enum StateStore {
                         idsByLocalId[local, default: []] += entry.ids
                     }
                     for id in entry.ids where sessionIds.contains(id) {
+                        if entry.info.projectThread { projectThreads.insert(id) }
                         if let title = entry.info.title, titles[id] == nil || mtime > titles[id]!.mtime {
                             titles[id] = (title, mtime)
                         }
@@ -307,6 +329,7 @@ enum StateStore {
         var result: [String: DesktopInfo] = [:]
         for (id, entry) in titles { result[id, default: DesktopInfo()].title = entry.value }
         for (id, entry) in dismissed { result[id, default: DesktopInfo()].dismissedPRs = entry.value }
+        for id in projectThreads { result[id, default: DesktopInfo()].projectThread = true }
         // A parent the hooks don't track (closed, pruned, CLI-less) leaves the
         // child unresolved — it simply stays a top-level row
         for (id, entry) in parents {
@@ -346,7 +369,7 @@ enum StateStore {
             let ids = Set(sessions.map { $0.sessionId })
             let targets = Set(sessions
                 .filter {
-                    $0.pr != nil || $0.title?.isEmpty != false
+                    $0.pr != nil || !$0.hasTitle
                         || ($0.host?.bundleId == HostJumper.claudeDesktopBundleId
                             && !($0.parentSessionId.map(ids.contains) ?? false))
                 }
@@ -410,6 +433,12 @@ enum StateStore {
             }
             if let parent = found.parentSessionId, obj["parentSessionId"] as? String != parent {
                 obj["parentSessionId"] = parent
+                changed = true
+            }
+            // Only marks the session; the hook fills in the thread id (and
+            // re-marks from the store itself, so a lost write heals)
+            if found.projectThread, !(obj["projectThread"] is [String: Any]) {
+                obj["projectThread"] = [String: Any]()
                 changed = true
             }
             // The store is authoritative: an emptied list clears the field, so
@@ -578,6 +607,7 @@ enum Theme {
     static let faMerge = "\u{F387}"         // code-merge
     static let faHand = "\u{F256}"          // hand (waiting for input)
     static let faCheck = "\u{F00C}"         // check (plan approved)
+    static let faProject = "\u{F542}"       // diagram-project (started from a Claude project thread)
     static func faFont(size: CGFloat) -> NSFont? {
         NSFont(name: "FontAwesome6Free-Solid", size: size)
     }
@@ -983,6 +1013,7 @@ final class SessionRowView: NSView {
     let treeGlyph = NSTextField(labelWithString: "└")   // shown on sub-session rows only
     let glyph = NSTextField(labelWithString: "")
     let projectLabel = NSTextField(labelWithString: "")
+    let threadBadge = NSTextField(labelWithString: "")  // project icon on sessions started from a Claude project thread
     let planBadge = NSTextField(labelWithString: "")    // green check icon after plan approval, until a new plan cycle starts
     let modeBadge = NSTextField(labelWithString: "")    // permission mode ("PLAN", "BYPASS", …)
     let rightLabel = NSTextField(labelWithString: "")   // elapsed time if available, otherwise status name
@@ -990,10 +1021,12 @@ final class SessionRowView: NSView {
     // badge, so the first update is a correct no-op for mode-less sessions
     private var modeRaw: String?
     private var planShown: Bool?
+    private var threadShown: Bool?
     // Gap before the time only while the badge shows — a constant 6 on an
     // empty badge would widen the right-side gap for every mode-less row
     private var badgeGap: NSLayoutConstraint?
     private var planGap: NSLayoutConstraint?
+    private var threadGap: NSLayoutConstraint?
     private let highlight = NSView()
     private let separator = NSBox()
     private let jumpButton = HoverButton()
@@ -1046,6 +1079,8 @@ final class SessionRowView: NSView {
         rightLabel.alignment = .right
         modeBadge.font = NSFont.systemFont(ofSize: 9, weight: .bold)
         planBadge.font = Self.faGlyphFont ?? NSFont.systemFont(ofSize: 11, weight: .bold)
+        threadBadge.font = Self.faGlyphFont ?? NSFont.systemFont(ofSize: 9, weight: .bold)
+        threadBadge.textColor = .secondaryLabelColor
 
         // Long session names must truncate with an ellipsis, never push the
         // right column: the name compresses first, the time/status never does.
@@ -1056,12 +1091,14 @@ final class SessionRowView: NSView {
         modeBadge.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         planBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         planBadge.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        threadBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        threadBadge.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
         addSubview(separator)
 
-        for v in [treeGlyph, glyph, projectLabel, planBadge, modeBadge, rightLabel] {
+        for v in [treeGlyph, glyph, projectLabel, threadBadge, planBadge, modeBadge, rightLabel] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -1082,11 +1119,12 @@ final class SessionRowView: NSView {
             glyph.widthAnchor.constraint(equalToConstant: 16),
             glyph.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            // [icon][project] ......... [plan badge][mode badge][time or status name]
+            // [icon][project] ... [thread badge][plan badge][mode badge][time or status name]
             projectLabel.leadingAnchor.constraint(equalTo: glyph.trailingAnchor, constant: 8),
             projectLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            projectLabel.trailingAnchor.constraint(lessThanOrEqualTo: planBadge.leadingAnchor, constant: -8),
+            projectLabel.trailingAnchor.constraint(lessThanOrEqualTo: threadBadge.leadingAnchor, constant: -8),
 
+            threadBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
             planBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
             modeBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
 
@@ -1102,6 +1140,8 @@ final class SessionRowView: NSView {
         badgeGap?.isActive = true
         planGap = planBadge.trailingAnchor.constraint(equalTo: modeBadge.leadingAnchor)
         planGap?.isActive = true
+        threadGap = threadBadge.trailingAnchor.constraint(equalTo: planBadge.leadingAnchor)
+        threadGap?.isActive = true
 
         // Hover-revealed jump button ("Open in <app>"). It swaps in for the
         // right label (same slot), so the row keeps its fixed height; the
@@ -1150,6 +1190,7 @@ final class SessionRowView: NSView {
         jumpButton.isHidden = !show
         rightLabel.isHidden = show
         planBadge.isHidden = show
+        threadBadge.isHidden = show
         modeBadge.isHidden = show
         titleClearsButton?.isActive = show
     }
@@ -1177,10 +1218,14 @@ final class SessionRowView: NSView {
         // still being generated (fresh session) show a placeholder instead
         // of the raw id; fall back to the id once the grace period passes.
         let name: String
-        if s.title?.isEmpty == false {
+        if s.hasTitle {
             name = s.title!
         } else if let created = s.createdAt, now - created < 30 {
             name = "New session…"
+        } else if s.projectThread != nil {
+            // The thread's opening message names the row once the hook has
+            // seen it in the transcript
+            name = "Project thread"
         } else {
             name = "Session " + String(s.sessionId.prefix(8))
         }
@@ -1202,6 +1247,15 @@ final class SessionRowView: NSView {
             modeBadge.setColor(badge.color)
             modeBadge.toolTip = badge.text.isEmpty ? nil : "Permission mode: \(mode ?? "")"
             badgeGap?.constant = badge.text.isEmpty ? 0 : -6
+        }
+
+        let fromThread = s.projectThread != nil
+        if fromThread != threadShown {
+            threadShown = fromThread
+            threadBadge.setText(fromThread
+                ? (Self.faGlyphFont != nil ? Theme.faProject : "PROJ") : "")
+            threadBadge.toolTip = fromThread ? "Started from a Claude project thread" : nil
+            threadGap?.constant = fromThread ? -6 : 0
         }
 
         let approved = !DisplayPrefs.hidePlan && s.planApprovedAt != nil
@@ -1953,7 +2007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // so sessions that never get a title stop triggering the store walk.
         if tickCount % 20 == 0, !isRefreshingUntitled {
             let untitled = Set(sessions.compactMap { s -> String? in
-                guard s.title?.isEmpty != false,
+                guard !s.hasTitle,
                       let created = s.createdAt, now - created < 300 else { return nil }
                 return s.sessionId
             })
