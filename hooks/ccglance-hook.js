@@ -240,7 +240,7 @@ function projectThread(transcriptPath) {
   try {
     const fd = fs.openSync(transcriptPath, "r");
     try {
-      const buf = Buffer.alloc(256 * 1024);
+      const buf = Buffer.alloc(64 * 1024);
       data = buf.toString("utf8", 0, fs.readSync(fd, buf, 0, buf.length, 0));
     } finally {
       fs.closeSync(fd);
@@ -261,7 +261,9 @@ function projectThread(transcriptPath) {
     const ts = obj.hearthRelayThreadTs;
     if (typeof ts === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(ts)) found.threadId = ts;
     const rows = Array.isArray(obj.hearthRelayRows) ? obj.hearthRelayRows : [];
-    for (const row of rows) {
+    // The user's own message names the row; any other row only when none does
+    const own = rows.filter((row) => row && row.author_kind === "owner");
+    for (const row of own.concat(rows)) {
       const label = row && cronLabel(row.text);
       if (label) {
         found.label = label;
@@ -1174,6 +1176,7 @@ async function main() {
   const ev = input.hook_event_name;
   let title = null;
   let thread = null; // set for a session started from a Claude project thread
+  let threadLabel = null;
   if (ev === "SessionStart" || ev === "UserPromptSubmit" || ev === "Stop" || ev === "Notification") {
     // Desktop store first (the title editable in Claude Desktop), then the
     // transcript (CLI / SDK renames), otherwise keep what we had.
@@ -1184,7 +1187,7 @@ async function main() {
     const relay = facts.projectThread || !title ? projectThread(input.transcript_path) : null;
     if (facts.projectThread || relay) {
       thread = { threadId: relay ? relay.threadId : null };
-      if (!title && relay) title = relay.label;
+      if (!title && relay) threadLabel = relay.label;
     }
   }
 
@@ -1230,10 +1233,14 @@ async function main() {
     }
     base.permissionMode = input.permission_mode;
   }
-  if (title) base.title = title;
   // An earlier version stored the placeholder as the title; without this the
   // row would keep it until a real title or the relay turned up
-  else if (base.title === PROJECT_THREAD_PLACEHOLDER) base.title = null;
+  if (base.title === PROJECT_THREAD_PLACEHOLDER) base.title = null;
+  if (title) base.title = title;
+  // Only ever a stand-in: a title this run failed to resolve again (a store
+  // file caught mid-write, a rename scrolled out of the transcript window)
+  // must not flip back to the opening message
+  else if (threadLabel && !base.title) base.title = threadLabel;
   if (thread) {
     const known = base.projectThread && typeof base.projectThread === "object" ? base.projectThread : {};
     base.projectThread = { threadId: thread.threadId || known.threadId || null };
