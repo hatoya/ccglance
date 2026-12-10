@@ -607,7 +607,6 @@ enum Theme {
     static let faMerge = "\u{F387}"         // code-merge
     static let faHand = "\u{F256}"          // hand (waiting for input)
     static let faCheck = "\u{F00C}"         // check (plan approved)
-    static let faProject = "\u{F542}"       // diagram-project (started from a Claude project thread)
     static func faFont(size: CGFloat) -> NSFont? {
         NSFont(name: "FontAwesome6Free-Solid", size: size)
     }
@@ -1013,7 +1012,6 @@ final class SessionRowView: NSView {
     let treeGlyph = NSTextField(labelWithString: "└")   // shown on sub-session rows only
     let glyph = NSTextField(labelWithString: "")
     let projectLabel = NSTextField(labelWithString: "")
-    let threadBadge = NSTextField(labelWithString: "")  // project icon on sessions started from a Claude project thread
     let planBadge = NSTextField(labelWithString: "")    // green check icon after plan approval, until a new plan cycle starts
     let modeBadge = NSTextField(labelWithString: "")    // permission mode ("PLAN", "BYPASS", …)
     let rightLabel = NSTextField(labelWithString: "")   // elapsed time if available, otherwise status name
@@ -1021,12 +1019,10 @@ final class SessionRowView: NSView {
     // badge, so the first update is a correct no-op for mode-less sessions
     private var modeRaw: String?
     private var planShown: Bool?
-    private var threadShown: Bool?
     // Gap before the time only while the badge shows — a constant 6 on an
     // empty badge would widen the right-side gap for every mode-less row
     private var badgeGap: NSLayoutConstraint?
     private var planGap: NSLayoutConstraint?
-    private var threadGap: NSLayoutConstraint?
     private let highlight = NSView()
     private let separator = NSBox()
     private let jumpButton = HoverButton()
@@ -1079,8 +1075,6 @@ final class SessionRowView: NSView {
         rightLabel.alignment = .right
         modeBadge.font = NSFont.systemFont(ofSize: 9, weight: .bold)
         planBadge.font = Self.faGlyphFont ?? NSFont.systemFont(ofSize: 11, weight: .bold)
-        threadBadge.font = Self.faGlyphFont ?? NSFont.systemFont(ofSize: 9, weight: .bold)
-        threadBadge.textColor = .secondaryLabelColor
 
         // Long session names must truncate with an ellipsis, never push the
         // right column: the name compresses first, the time/status never does.
@@ -1091,14 +1085,12 @@ final class SessionRowView: NSView {
         modeBadge.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         planBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         planBadge.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        threadBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
-        threadBadge.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
         addSubview(separator)
 
-        for v in [treeGlyph, glyph, projectLabel, threadBadge, planBadge, modeBadge, rightLabel] {
+        for v in [treeGlyph, glyph, projectLabel, planBadge, modeBadge, rightLabel] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -1119,12 +1111,11 @@ final class SessionRowView: NSView {
             glyph.widthAnchor.constraint(equalToConstant: 16),
             glyph.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            // [icon][project] ... [thread badge][plan badge][mode badge][time or status name]
+            // [icon][project] ......... [plan badge][mode badge][time or status name]
             projectLabel.leadingAnchor.constraint(equalTo: glyph.trailingAnchor, constant: 8),
             projectLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            projectLabel.trailingAnchor.constraint(lessThanOrEqualTo: threadBadge.leadingAnchor, constant: -8),
+            projectLabel.trailingAnchor.constraint(lessThanOrEqualTo: planBadge.leadingAnchor, constant: -8),
 
-            threadBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
             planBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
             modeBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
 
@@ -1140,8 +1131,6 @@ final class SessionRowView: NSView {
         badgeGap?.isActive = true
         planGap = planBadge.trailingAnchor.constraint(equalTo: modeBadge.leadingAnchor)
         planGap?.isActive = true
-        threadGap = threadBadge.trailingAnchor.constraint(equalTo: planBadge.leadingAnchor)
-        threadGap?.isActive = true
 
         // Hover-revealed jump button ("Open in <app>"). It swaps in for the
         // right label (same slot), so the row keeps its fixed height; the
@@ -1190,7 +1179,6 @@ final class SessionRowView: NSView {
         jumpButton.isHidden = !show
         rightLabel.isHidden = show
         planBadge.isHidden = show
-        threadBadge.isHidden = show
         modeBadge.isHidden = show
         titleClearsButton?.isActive = show
     }
@@ -1247,15 +1235,6 @@ final class SessionRowView: NSView {
             modeBadge.setColor(badge.color)
             modeBadge.toolTip = badge.text.isEmpty ? nil : "Permission mode: \(mode ?? "")"
             badgeGap?.constant = badge.text.isEmpty ? 0 : -6
-        }
-
-        let fromThread = s.projectThread != nil
-        if fromThread != threadShown {
-            threadShown = fromThread
-            threadBadge.setText(fromThread
-                ? (Self.faGlyphFont != nil ? Theme.faProject : "PROJ") : "")
-            threadBadge.toolTip = fromThread ? "Started from a Claude project thread" : nil
-            threadGap?.constant = fromThread ? -6 : 0
         }
 
         let approved = !DisplayPrefs.hidePlan && s.planApprovedAt != nil

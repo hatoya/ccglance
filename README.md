@@ -80,7 +80,7 @@ When a session goes idle, its row icon shows the pull-request state of the sessi
 
 ### Claude project threads
 
-Sessions that a Claude project thread starts on this Mac (through Remote Control) show up like any other session, grouped under the folder they run in, with a small project icon next to the badges. Claude Desktop gives every such session the same `Local session (from a project)` title and the thread's own title is never written to the Mac, so the row is named after the message that opened the thread instead; a title Claude Desktop generates later replaces it. Threads that run in the cloud never touch this Mac's hooks and are not shown.
+Sessions that a Claude project thread starts on this Mac (through Remote Control) show up like any other session, grouped under the folder they run in. Claude Desktop gives every such session the same `Local session (from a project)` title and the thread's own title is never written to the Mac, so the row is named after the message that opened the thread instead; a title Claude Desktop generates later replaces it. Threads that run in the cloud never touch this Mac's hooks and are not shown.
 
 ### Supported surfaces
 
