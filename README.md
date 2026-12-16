@@ -88,7 +88,7 @@ If the automatic hook setup doesn't work, run it manually from the folder you ex
 node ".\hooks\install.js"
 ```
 
-Not yet on Windows: the hover button that jumps to the session's terminal window, and pinning the panel to every virtual desktop (it shows on the desktop it was launched on).
+Not yet on Windows: the hover button that jumps to the session's terminal window, hiding the panel ("Hide panel"), and pinning the panel to every virtual desktop (it shows on the desktop it was launched on).
 
 ### Build from source on Windows
 
