@@ -61,8 +61,9 @@ Three processes write the same file:
    `Stop`, PR-mutating tool calls, and by the panel's periodic refresh) writes
    only `pr`. It deliberately leaves `updatedAt` alone so PR polling never
    extends the 12-hour prune window.
-3. **The panel** patches `title` and `prDismissed` from the Claude Desktop
-   store (raw JSON patch, unknown keys preserved).
+3. **The panel** patches `title`, `prDismissed`, `parentSessionId` and an
+   empty `projectThread` marker from the Claude Desktop store (raw JSON patch,
+   unknown keys preserved).
 
 Serialization: writers take `<file>.lock` (created with `O_EXCL`, content is
 the writer's pid). A lock older than 5 s is considered stale and stolen; a
@@ -101,9 +102,11 @@ to be empty"; an absent key means "never set by this writer version" or
 | `createdAt` | number | hook, once | Panels show `New session…` as the title for 30 s after this when `title` is empty. |
 | `updatedAt` | number | hook (not the `--fetch-pr` child) | Bumped on every event. Required; drives the 12-hour prune. |
 | `agents` | array | hook | Running subagents, newest last, at most 10. Key absent until the first agent. |
-| `tasks` | array | hook | Running background commands and monitors, newest last, at most 10. Key absent until the first task. |
+| `tasks` | array | hook | Running background commands, monitors and scheduled prompts, newest last, at most 10. Key absent until the first task. |
 | `pr` | object | `--fetch-pr` child | Absent when `gh` definitively reports no PR; unchanged on transient failures. |
 | `prDismissed` | string[] | panel | PR URLs dismissed in Claude Desktop, sorted, at most 32. A panel hides the PR indicator when `pr.url` is listed. |
+| `parentSessionId` | string | panel | Session that started this one in Claude Desktop (side session or task card), resolved from the store's `spawnedFrom`. Panels nest the row under that session while it is on the panel (indent capped at 3 levels); otherwise it stays top-level. |
+| `projectThread` | object | hook, panel | `{ "threadId": string \| null }`. Present when a Claude project thread started the session. The store title `Local session (from a project)` is a placeholder and counts as no title; panels then show `Project thread` once the `New session…` grace period has passed. |
 | `host` | object | hook, on creation and every `SessionStart` | See below. |
 | `env` | string | hook, alongside `host` | Name of an isolated environment (claude-desktop-switcher profile) derived from `CLAUDE_CONFIG_DIR`. Key deleted for the default environment. Recorded, not displayed. |
 | `turnActive` | boolean | hook | *hook-private.* Distinguishes a steering message from a new turn. |
@@ -132,11 +135,17 @@ Panel label: `description`, else `type`, else `agent`.
 | `taskId` | string \| null | Background shell id from the tool response. Rows without one are dropped at turn boundaries. |
 | `description` | string \| null | Tool description, else the monitor condition, else the program name of the command with env-assignment prefixes stripped. The raw command is never stored: background commands are where inline secrets live and the panel ends up in screenshots. |
 | `startedAt` | number | |
-| `kind` | `"monitor"` | Monitor rows only. |
+| `kind` | `"monitor"` \| `"cron"` | Monitor rows and scheduled prompts (`CronCreate`) only. |
+| `fireAt` | number | Cron rows only. Next scheduled fire time; the hook advances it for recurring jobs. |
+| `recurring` | boolean | Cron rows only. |
+| `cronId`, `cronExpr` | string | Cron rows only. Hook bookkeeping. |
 | `monitorId` | string | Monitor rows only. |
 | `expiresAt` | number \| null | Monitor rows only. The hook drops the row once this passes. |
 
-Panel label: `description`, else `monitor` for monitors, else `command`.
+Panel label: `description`, else `monitor` for monitors, `scheduled` for cron
+rows, else `command`. A cron row shows a still glyph (`↻` recurring, `◷`
+one-shot) instead of the spinner and counts down to `fireAt` (`in 4m 10s`,
+`due` once it has passed).
 
 ### `pr`
 

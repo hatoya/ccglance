@@ -168,7 +168,7 @@ public partial class PanelWindow : Window
         if (_tick % 20 == 0 && !_refreshingUntitled)
         {
             var untitled = _sessions
-                .Where(s => string.IsNullOrEmpty(s.Title) && s.CreatedAt is double c && now - c < 300)
+                .Where(s => !s.HasTitle && s.CreatedAt is double c && now - c < 300)
                 .Select(s => s.SessionId)
                 .ToHashSet();
             if (untitled.Count > 0)
@@ -178,15 +178,13 @@ public partial class PanelWindow : Window
             }
         }
 
-        var grouped = _sessions
-            .GroupBy(s => s.Project ?? "—")
-            .Select(g => (Name: g.Key, Sessions: g.ToList()))
-            .OrderBy(g => g.Name.ToLowerInvariant(), StringComparer.Ordinal)
-            .ToList();
+        // Grouped by project, sub-sessions under their parent
+        var grouped = SessionTree.Groups(_sessions);
 
-        // Rebuild rows only when the structure changes; otherwise update in place
+        // Rebuild rows only when the structure changes; otherwise update in
+        // place. Depth is applied on every update, so it stays out of the signature
         var signature = string.Join("|", grouped.Select(g =>
-            $"{g.Name}#{g.Sessions.Count}#{string.Join(",", g.Sessions.Select(ChildItem.Count))}"));
+            $"{g.Name}#{g.Entries.Count}#{string.Join(",", g.Entries.Select(e => ChildItem.Count(e.Session)))}"));
         if (signature != _signature)
         {
             _signature = signature;
@@ -196,7 +194,7 @@ public partial class PanelWindow : Window
             foreach (var group in grouped)
             {
                 Rows.Children.Add(new GroupHeaderRow(group.Name));
-                foreach (var session in group.Sessions)
+                foreach (var (session, _) in group.Entries)
                 {
                     var row = new SessionRow();
                     Rows.Children.Add(row);
@@ -216,19 +214,21 @@ public partial class PanelWindow : Window
         var childCount = 0;
         foreach (var group in grouped)
         {
-            for (var j = 0; j < group.Sessions.Count; j++)
+            for (var j = 0; j < group.Entries.Count; j++)
             {
                 if (rowIndex >= _rows.Count) break;
-                var session = group.Sessions[j];
+                var (session, depth) = group.Entries[j];
+                _rows[rowIndex].Depth = depth;
                 _rows[rowIndex].Update(session, _sparkIndex, now);
                 var children = ChildItem.All(session);
                 childCount += children.Count;
                 // Hairline after every visual row except the group's last one
-                var lastInGroup = j == group.Sessions.Count - 1;
+                var lastInGroup = j == group.Entries.Count - 1;
                 _rows[rowIndex].ShowSeparator = children.Count > 0 || !lastInGroup;
                 for (var k = 0; k < children.Count; k++)
                 {
                     if (childIndex >= _childRows.Count) break;
+                    _childRows[childIndex].Depth = depth;
                     _childRows[childIndex].Update(children[k], _sparkIndex, now);
                     _childRows[childIndex].ShowSeparator = !(lastInGroup && k == children.Count - 1);
                     childIndex++;

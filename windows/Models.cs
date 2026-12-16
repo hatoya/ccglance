@@ -18,7 +18,11 @@ public sealed class BackgroundTask
     [JsonPropertyName("taskId")] public string? TaskId { get; set; }
     [JsonPropertyName("description")] public string? Description { get; set; }
     [JsonPropertyName("startedAt")] public double? StartedAt { get; set; }
+    // "monitor" for Monitor watches, "cron" for scheduled prompts; null for shell commands
     [JsonPropertyName("kind")] public string? Kind { get; set; }
+    // cron rows only: next fire time (epoch seconds), and whether it repeats
+    [JsonPropertyName("fireAt")] public double? FireAt { get; set; }
+    [JsonPropertyName("recurring")] public bool? Recurring { get; set; }
 }
 
 public sealed class PRInfo
@@ -42,8 +46,17 @@ public sealed class HostInfo
     [JsonPropertyName("winSessionName")] public string? WinSessionName { get; set; }
 }
 
+public sealed class ProjectThread
+{
+    [JsonPropertyName("threadId")] public string? ThreadId { get; set; }
+}
+
 public sealed class SessionState
 {
+    // Claude Desktop gives every project-thread session this same title until
+    // it generates a real one, so it counts as no title. Mirrors the hook's constant
+    public const string ProjectThreadPlaceholder = "Local session (from a project)";
+
     [JsonPropertyName("sessionId"), JsonRequired] public string SessionId { get; set; } = "";
     [JsonPropertyName("project")] public string? Project { get; set; }
     [JsonPropertyName("title")] public string? Title { get; set; }
@@ -65,6 +78,11 @@ public sealed class SessionState
     [JsonPropertyName("permissionMode")] public string? PermissionMode { get; set; }
     [JsonPropertyName("planApprovedAt")] public double? PlanApprovedAt { get; set; }
 
+    // Session that started this one in Claude Desktop; resolved by the app, not the hook
+    [JsonPropertyName("parentSessionId")] public string? ParentSessionId { get; set; }
+    [JsonPropertyName("projectThread")] public ProjectThread? ProjectThread { get; set; }
+
+    public bool HasTitle => !string.IsNullOrEmpty(Title) && Title != ProjectThreadPlaceholder;
     public bool IsActive => Status != "idle";
     public bool IsWaiting => Status == "permission";
     public bool IsWorking => Status == "thinking" || Status == "tool";

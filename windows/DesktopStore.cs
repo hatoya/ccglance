@@ -1,7 +1,8 @@
 // Claude Desktop side channel — the title edited in the Desktop app and the
 // PR chips dismissed there live in its own store, not in the transcript:
 //   %APPDATA%\Claude\claude-code-sessions\<ws>\<x>\local_<id>.json
-//   { "title", "cliSessionId", "bridgeSessionIds": [...], "prs": [{ "url", "dismissed" }] }
+//   { "title", "cliSessionId", "bridgeSessionIds": [...], "prs": [{ "url", "dismissed" }],
+//     "spawnedFrom": { "sessionId" }, "remoteControlSpawn": { "projectThreadChild" } }
 // Port of StateStore's desktop* functions and DesktopStoreWatcher in
 // main.swift; FileSystemWatcher stands in for FSEvents.
 using System.IO;
@@ -17,7 +18,20 @@ internal static class DesktopStore
     {
         public string? Title;
         public List<string>? DismissedPrs;
+        public string? ParentSessionId; // resolved CLI id of the spawning session (InfoFor results only)
+        public bool ProjectThread;      // remoteControlSpawn.projectThreadChild
     }
+
+    // Store-side identity of one file: its own Desktop id ("local_<uuid>") and,
+    // for a session started from another one (side session or task card), the
+    // spawning session's Desktop id from `spawnedFrom`
+    private readonly record struct Link(string? LocalId, string? ParentLocalId);
+
+    // What a walk remembers about one file, so the next walk re-parses only
+    // files whose (mtime, size) changed: the store is one ~450KB JSON file per
+    // Desktop session and is rarely pruned. Touched only while holding Gate
+    private sealed record CacheEntry(DateTime Mtime, long Size, List<string> Ids, Info Info, Link Link);
+    private static Dictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
 
     private const int DismissedPrLimit = 32;
     // Store walks are serialized: launch sweep, watcher, untitled poll and the
@@ -103,7 +117,7 @@ internal static class DesktopStore
         return null;
     }
 
-    private static (List<string> ids, Info info)? ParseStoreFile(string path)
+    private static (List<string> ids, Info info, Link link)? ParseStoreFile(string path)
     {
         try
         {
@@ -119,12 +133,23 @@ internal static class DesktopStore
                     if (b.ValueKind == JsonValueKind.String) ids.Add(b.GetString()!);
             if (ids.Count == 0) return null;
 
+            string? localId = root.TryGetProperty("sessionId", out var sid) && sid.ValueKind == JsonValueKind.String
+                ? sid.GetString() : null;
+            string? parentLocalId = null;
+            if (root.TryGetProperty("spawnedFrom", out var spawned) && spawned.ValueKind == JsonValueKind.Object
+                && spawned.TryGetProperty("sessionId", out var ps) && ps.ValueKind == JsonValueKind.String
+                && ps.GetString() is { Length: > 0 } parent && parent != localId)
+                parentLocalId = parent;
+
             var info = new Info();
             if (root.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String)
             {
                 var title = t.GetString()!.Trim();
-                if (title.Length > 0) info.Title = title;
+                if (title.Length > 0 && title != SessionState.ProjectThreadPlaceholder) info.Title = title;
             }
+            if (root.TryGetProperty("remoteControlSpawn", out var spawn) && spawn.ValueKind == JsonValueKind.Object
+                && spawn.TryGetProperty("projectThreadChild", out var ptc) && ptc.ValueKind == JsonValueKind.True)
+                info.ProjectThread = true;
             // Read only when present so an older store never blanks dismissals
             // resolved from another file. Keyed by url: it is what both the
             // store entry and gh's output always carry
@@ -140,7 +165,7 @@ internal static class DesktopStore
                 }
                 info.DismissedPrs = urls.TakeLast(DismissedPrLimit).OrderBy(x => x, StringComparer.Ordinal).ToList();
             }
-            return (ids, info);
+            return (ids, info, new Link(localId, parentLocalId));
         }
         catch
         {
@@ -149,47 +174,102 @@ internal static class DesktopStore
     }
 
     // Title and dismissals resolve independently: each takes the newest file
-    // that carries it, so a fresher file missing one half never blanks the other
-    private static Dictionary<string, Info> InfoFor(HashSet<string> sessionIds)
+    // that carries it, so a fresher file missing one half never blanks the
+    // other. `tracked` (every session with a state file) is what a spawning
+    // session's id may resolve to: the parent's store file lists several ids,
+    // and only the one the hooks write under can nest its children on the panel.
+    // Caller holds Gate.
+    private static Dictionary<string, Info> InfoFor(HashSet<string> sessionIds, HashSet<string> tracked)
     {
         var titles = new Dictionary<string, (string value, DateTime mtime)>();
         var dismissed = new Dictionary<string, (List<string> value, DateTime mtime)>();
+        var parents = new Dictionary<string, (string value, DateTime mtime)>(); // CLI id → parent's Desktop id
+        var projectThreads = new HashSet<string>();
+        var idsByLocalId = new Dictionary<string, List<string>>();
+        // Rebuilt from scratch each walk so deleted files drop out
+        var nextCache = new Dictionary<string, CacheEntry>(_cache.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var root in Roots())
         {
-            IEnumerable<string> files;
+            IEnumerable<FileInfo> files;
             try
             {
-                files = Directory.EnumerateFiles(root, "*.json", SearchOption.AllDirectories);
+                files = new DirectoryInfo(root).EnumerateFiles("*.json", new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                });
             }
             catch
             {
                 continue;
             }
-            foreach (var file in files)
+            try
             {
-                if (ParseStoreFile(file) is not var (ids, info)) continue;
-                DateTime mtime;
-                try
+                foreach (var file in files)
                 {
-                    mtime = File.GetLastWriteTimeUtc(file);
-                }
-                catch
-                {
-                    mtime = DateTime.MinValue;
-                }
-                foreach (var id in ids)
-                {
-                    if (!sessionIds.Contains(id)) continue;
-                    if (info.Title != null && (!titles.TryGetValue(id, out var ct) || mtime > ct.mtime))
-                        titles[id] = (info.Title, mtime);
-                    if (info.DismissedPrs != null && (!dismissed.TryGetValue(id, out var cd) || mtime > cd.mtime))
-                        dismissed[id] = (info.DismissedPrs, mtime);
+                    // The enumeration already carries mtime and size: no extra stat
+                    DateTime mtime;
+                    long size;
+                    try
+                    {
+                        mtime = file.LastWriteTimeUtc;
+                        size = file.Length;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    CacheEntry entry;
+                    if (_cache.TryGetValue(file.FullName, out var cached) && cached.Mtime == mtime && cached.Size == size)
+                        entry = cached;
+                    else if (ParseStoreFile(file.FullName) is var (ids, info, link))
+                        entry = new CacheEntry(mtime, size, ids, info, link);
+                    else
+                        // Remembered too, so an unparsable file (a foreign schema,
+                        // a truncated write) isn't re-read every walk; a completed
+                        // write changes mtime/size and re-parses
+                        entry = new CacheEntry(mtime, size, new List<string>(), new Info(), default);
+                    nextCache[file.FullName] = entry;
+
+                    if (entry.Link.LocalId is string local)
+                    {
+                        if (!idsByLocalId.TryGetValue(local, out var list)) idsByLocalId[local] = list = new List<string>();
+                        list.AddRange(entry.Ids);
+                    }
+                    foreach (var id in entry.Ids)
+                    {
+                        if (!sessionIds.Contains(id)) continue;
+                        if (entry.Info.ProjectThread) projectThreads.Add(id);
+                        if (entry.Info.Title != null && (!titles.TryGetValue(id, out var ct) || mtime > ct.mtime))
+                            titles[id] = (entry.Info.Title, mtime);
+                        if (entry.Info.DismissedPrs != null && (!dismissed.TryGetValue(id, out var cd) || mtime > cd.mtime))
+                            dismissed[id] = (entry.Info.DismissedPrs, mtime);
+                        if (entry.Link.ParentLocalId != null && (!parents.TryGetValue(id, out var cp) || mtime > cp.mtime))
+                            parents[id] = (entry.Link.ParentLocalId, mtime);
+                    }
                 }
             }
+            catch (Exception ex)
+            {
+                // A directory vanishing mid-walk ends this root's enumeration
+                App.Log(ex);
+            }
         }
+        _cache = nextCache;
+
         var result = new Dictionary<string, Info>();
-        foreach (var (id, e) in titles) (result[id] = result.GetValueOrDefault(id) ?? new Info()).Title = e.value;
-        foreach (var (id, e) in dismissed) (result[id] = result.GetValueOrDefault(id) ?? new Info()).DismissedPrs = e.value;
+        Info Slot(string id) => result.TryGetValue(id, out var i) ? i : result[id] = new Info();
+        foreach (var (id, e) in titles) Slot(id).Title = e.value;
+        foreach (var (id, e) in dismissed) Slot(id).DismissedPrs = e.value;
+        foreach (var id in projectThreads) Slot(id).ProjectThread = true;
+        // A parent the hooks don't track (closed, pruned, CLI-less) leaves the
+        // child unresolved: it simply stays a top-level row
+        foreach (var (id, e) in parents)
+        {
+            if (!idsByLocalId.TryGetValue(e.value, out var candidates)) continue;
+            var parent = candidates.FirstOrDefault(c => c != id && tracked.Contains(c));
+            if (parent != null) Slot(id).ParentSessionId = parent;
+        }
         return result;
     }
 
@@ -216,15 +296,22 @@ internal static class DesktopStore
     }
 
     // Catch-up for renames and dismissals made while the app was down, scoped
-    // to sessions that can change on screen; delayed past the watcher's first
-    // callback for the same files
+    // to sessions that can change on screen: a PR icon to hide, a name still
+    // missing, or a parent not resolved to a session on the panel. The hook
+    // records no Desktop host marker on Windows, so the last case covers every
+    // session whenever a Desktop store exists; without one nothing is walked.
+    // Delayed past the watcher's first callback for the same files
     public static void SweepAtLaunch()
     {
         Task.Run(async () =>
         {
             await Task.Delay(3000);
-            var targets = SessionStore.Load()
-                .Where(s => s.Pr != null || string.IsNullOrEmpty(s.Title))
+            var sessions = SessionStore.Load();
+            var ids = sessions.Select(s => s.SessionId).ToHashSet();
+            var hasStore = Roots().Count > 0;
+            var targets = sessions
+                .Where(s => s.Pr != null || !s.HasTitle
+                    || (hasStore && !(s.ParentSessionId != null && ids.Contains(s.ParentSessionId))))
                 .Select(s => s.SessionId)
                 .ToHashSet();
             if (targets.Count > 0) EnqueueRefresh(targets);
@@ -242,10 +329,11 @@ internal static class DesktopStore
         {
             return;
         }
-        var targets = files.Select(Path.GetFileNameWithoutExtension).OfType<string>().ToHashSet();
+        var tracked = files.Select(Path.GetFileNameWithoutExtension).OfType<string>().ToHashSet();
+        var targets = new HashSet<string>(tracked);
         if (only != null) targets.IntersectWith(only);
         if (targets.Count == 0) return;
-        Persist(InfoFor(targets));
+        Persist(InfoFor(targets, tracked));
     }
 
     // Changed store files → the sessions they name → store-wide newest rule,
@@ -254,7 +342,7 @@ internal static class DesktopStore
     {
         var ids = new HashSet<string>();
         foreach (var p in paths)
-            if (ParseStoreFile(p) is var (fileIds, _)) ids.UnionWith(fileIds);
+            if (ParseStoreFile(p) is var (fileIds, _, _)) ids.UnionWith(fileIds);
         if (ids.Count > 0) EnqueueRefresh(ids);
     }
 
@@ -269,9 +357,21 @@ internal static class DesktopStore
             var obj = ReadObject(file);
             if (obj == null) continue;
             var changed = false;
-            if (found.Title != null && !(obj["title"] is JsonValue tv && tv.TryGetValue<string>(out var cur) && cur == found.Title))
+            if (found.Title != null && ReadString(obj["title"]) != found.Title)
             {
                 obj["title"] = found.Title;
+                changed = true;
+            }
+            if (found.ParentSessionId != null && ReadString(obj["parentSessionId"]) != found.ParentSessionId)
+            {
+                obj["parentSessionId"] = found.ParentSessionId;
+                changed = true;
+            }
+            // Only marks the session; the hook fills in the thread id (and
+            // re-marks from the store itself, so a lost write heals)
+            if (found.ProjectThread && obj["projectThread"] is not JsonObject)
+            {
+                obj["projectThread"] = new JsonObject();
                 changed = true;
             }
             // The store is authoritative: an emptied list clears the field
@@ -295,14 +395,25 @@ internal static class DesktopStore
             if (!changed) continue;
             WriteObject(file, obj);
             // A hook's read-modify-write can land between our read and write. A
-            // lost title heals at the next turn boundary; a lost dismissal never
-            // does (the hook doesn't read the store's PR list), so verify once
-            if (found.DismissedPrs is not { Count: > 0 } want) continue;
+            // lost title heals at the next turn boundary; a lost dismissal or
+            // parent never does (the hook reads neither from the store), so
+            // verify those once
+            var want = found.DismissedPrs is { Count: > 0 } d ? d : null;
+            if (want == null && found.ParentSessionId == null) continue;
             var reread = ReadObject(file);
             if (reread == null) continue;
-            if (ReadStrings(reread["prDismissed"]) is List<string> got && got.SequenceEqual(want)) continue;
-            reread["prDismissed"] = ToArray(want);
-            WriteObject(file, reread);
+            var lost = false;
+            if (want != null && !(ReadStrings(reread["prDismissed"]) is List<string> got && got.SequenceEqual(want)))
+            {
+                reread["prDismissed"] = ToArray(want);
+                lost = true;
+            }
+            if (found.ParentSessionId != null && ReadString(reread["parentSessionId"]) != found.ParentSessionId)
+            {
+                reread["parentSessionId"] = found.ParentSessionId;
+                lost = true;
+            }
+            if (lost) WriteObject(file, reread);
         }
     }
 
@@ -357,6 +468,9 @@ internal static class DesktopStore
             }
         }
     }
+
+    private static string? ReadString(JsonNode? node) =>
+        node is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
     private static List<string>? ReadStrings(JsonNode? node)
     {

@@ -19,8 +19,10 @@ internal static class RowText
 
     public static string Title(SessionState s, double now)
     {
-        if (!string.IsNullOrEmpty(s.Title)) return s.Title;
+        if (s.HasTitle) return s.Title!;
         if (s.CreatedAt is double created && now - created < 30) return "New session…";
+        // The thread's opening message names the row once the hook has seen it
+        if (s.ProjectThread != null) return "Project thread";
         return "Session " + s.SessionId[..Math.Min(8, s.SessionId.Length)];
     }
 
@@ -54,6 +56,18 @@ internal static class RowText
         // Mirrors monospacedDigitSystemFont so the counter doesn't jitter
         block.SetValue(System.Windows.Documents.Typography.NumeralAlignmentProperty, FontNumeralAlignment.Tabular);
         return block;
+    }
+
+    // Scheduled prompts count down to the fire instead of up from the start
+    public static string Countdown(double fireAt, double now)
+    {
+        // Clamped: a corrupt fireAt must not overflow the int conversion
+        var rem = (int)Math.Min(Math.Max(fireAt - now, -1), 1e9);
+        if (rem <= 0) return "due";
+        if (rem >= 86400) return $"in {rem / 86400}d {rem % 86400 / 3600}h";
+        if (rem >= 3600) return $"in {rem / 3600}h {rem % 3600 / 60}m";
+        if (rem >= 60) return $"in {rem / 60}m {rem % 60}s";
+        return $"in {rem}s";
     }
 
     public static Rectangle Separator()
@@ -90,7 +104,13 @@ internal sealed class GroupHeaderRow : Grid
 internal sealed class SessionRow : Grid
 {
     public const double RowHeight = 28;
+    // Horizontal step per nesting level; matches ChildRow's tree glyph + spark
+    // offset so the columns line up
+    public const double IndentStep = 20;
+    public const int MaxDepth = 3;
 
+    private readonly TextBlock _tree;
+    private int _depth;
     private readonly Rectangle _highlight;
     private readonly SolidColorBrush _pulse = new(Colors.Transparent);
     private readonly TextBlock _glyph;
@@ -116,6 +136,15 @@ internal sealed class SessionRow : Grid
         _highlight = new Rectangle { RadiusX = 4, RadiusY = 4, Fill = _pulse, IsHitTestVisible = false };
         SetColumnSpan(_highlight, 5);
         Children.Add(_highlight);
+
+        // Shown on sub-session rows only; sits in the indent left of the glyph
+        _tree = RowText.Glyph(Theme.TertiaryLabel);
+        _tree.Text = "└";
+        _tree.HorizontalAlignment = HorizontalAlignment.Left;
+        _tree.Margin = new Thickness(8, 0, 0, 0);
+        _tree.Visibility = Visibility.Collapsed;
+        SetColumn(_tree, 0);
+        Children.Add(_tree);
 
         _glyph = RowText.Glyph(Theme.Idle);
         _glyph.Margin = new Thickness(8, 0, 0, 0);
@@ -154,10 +183,26 @@ internal sealed class SessionRow : Grid
         set => _separator.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    // 0 for a top-level session, 1+ for one started from the session above
+    // it in Claude Desktop
+    public int Depth
+    {
+        set
+        {
+            var level = Math.Clamp(value, 0, MaxDepth);
+            if (level == _depth) return;
+            _depth = level;
+            _glyph.Margin = new Thickness(8 + level * IndentStep, 0, 0, 0);
+            _tree.Margin = new Thickness(8 + Math.Max(level - 1, 0) * IndentStep, 0, 0, 0);
+            _tree.Visibility = level == 0 ? Visibility.Collapsed : Visibility.Visible;
+        }
+    }
+
     public void Update(SessionState s, int sparkIndex, double now)
     {
         var prefs = Settings.Current;
-        _title.Text = RowText.Title(s, now);
+        var title = RowText.Title(s, now);
+        if (_title.Text != title) _title.Text = title;
 
         // Mode badge
         var (modeText, modeColor) = ModeBadge(prefs.HideModeBadge ? null : s.PermissionMode);
@@ -264,8 +309,11 @@ internal sealed class SessionRow : Grid
     }
 }
 
-internal readonly record struct ChildItem(string Label, double? StartedAt)
+// FireAt is set for scheduled prompts (cron rows) only
+internal readonly record struct ChildItem(string Label, double? StartedAt, double? FireAt = null, bool Recurring = false)
 {
+    private static string Name(string? text, string fallback) => string.IsNullOrEmpty(text) ? fallback : text;
+
     public static int Count(SessionState s) =>
         Settings.Current.HideBackgroundTasks ? 0 : (s.Agents?.Count ?? 0) + (s.Tasks?.Count ?? 0);
 
@@ -276,10 +324,15 @@ internal readonly record struct ChildItem(string Label, double? StartedAt)
         if (Settings.Current.HideBackgroundTasks) return items;
         if (s.Agents != null)
             foreach (var a in s.Agents)
-                items.Add(new ChildItem(a.Description ?? a.Type ?? "agent", a.StartedAt));
+                items.Add(new ChildItem(Name(a.Description, Name(a.Type, "agent")), a.StartedAt));
         if (s.Tasks != null)
             foreach (var t in s.Tasks)
-                items.Add(new ChildItem(t.Description ?? (t.Kind == "monitor" ? "monitor" : "command"), t.StartedAt));
+            {
+                var cron = t.Kind == "cron";
+                var fallback = t.Kind == "monitor" ? "monitor" : cron ? "scheduled" : "command";
+                items.Add(new ChildItem(Name(t.Description, fallback), t.StartedAt,
+                    cron ? t.FireAt : null, cron && t.Recurring == true));
+            }
         return items;
     }
 }
@@ -288,6 +341,8 @@ internal sealed class ChildRow : Grid
 {
     public const double RowHeight = 24;
 
+    private readonly TextBlock _tree;
+    private int _depth;
     private readonly TextBlock _spark;
     private readonly TextBlock _desc;
     private readonly TextBlock _time;
@@ -301,11 +356,11 @@ internal sealed class ChildRow : Grid
         ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var tree = RowText.Glyph(Theme.TertiaryLabel);
-        tree.Text = "└";
-        tree.Margin = new Thickness(8, 0, 0, 0);
-        SetColumn(tree, 0);
-        Children.Add(tree);
+        _tree = RowText.Glyph(Theme.TertiaryLabel);
+        _tree.Text = "└";
+        _tree.Margin = new Thickness(8, 0, 0, 0);
+        SetColumn(_tree, 0);
+        Children.Add(_tree);
 
         _spark = RowText.Glyph(Theme.Orange);
         _spark.Margin = new Thickness(4, 0, 0, 0);
@@ -334,12 +389,87 @@ internal sealed class ChildRow : Grid
         set => _separator.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    // Nesting level of the owning session row (SessionRow.Depth)
+    public int Depth
+    {
+        set
+        {
+            var level = Math.Clamp(value, 0, SessionRow.MaxDepth);
+            if (level == _depth) return;
+            _depth = level;
+            _tree.Margin = new Thickness(8 + level * SessionRow.IndentStep, 0, 0, 0);
+        }
+    }
+
     public void Update(ChildItem item, int sparkIndex, double now)
     {
-        var spark = Theme.SparkFrames[sparkIndex % Theme.SparkFrames.Length];
+        // A scheduled prompt is waiting, not working: a still glyph instead of
+        // the spinner, and a countdown that stays visible with elapsed time hidden
+        var spark = item.FireAt != null
+            ? (item.Recurring ? "↻" : "◷")
+            : Theme.SparkFrames[sparkIndex % Theme.SparkFrames.Length];
         if (_spark.Text != spark) _spark.Text = spark;
         if (_desc.Text != item.Label) _desc.Text = item.Label;
-        var time = Settings.Current.HideElapsedTime ? "" : RowText.Elapsed(item.StartedAt, now);
+        var time = item.FireAt is double fire ? RowText.Countdown(fire, now)
+            : Settings.Current.HideElapsedTime ? "" : RowText.Elapsed(item.StartedAt, now);
         if (_time.Text != time) _time.Text = time;
+    }
+}
+
+// Sub-sessions nested under the session that started them — SessionTree in main.swift
+internal readonly record struct SessionEntry(SessionState Session, int Depth);
+
+internal static class SessionTree
+{
+    // Project groups in display order. A session started from another one in
+    // Claude Desktop follows its parent (and joins the parent's group even when
+    // its worktree resolves to another project); one whose parent isn't on the
+    // panel stays a top-level row. `sessions` keeps its order among siblings.
+    public static List<(string Name, List<SessionEntry> Entries)> Groups(List<SessionState> sessions)
+    {
+        var ids = sessions.Select(s => s.SessionId).ToHashSet();
+        var children = new Dictionary<string, List<SessionState>>();
+        var roots = new List<SessionState>();
+        foreach (var s in sessions)
+        {
+            if (s.ParentSessionId is string parent && parent != s.SessionId && ids.Contains(parent))
+            {
+                if (!children.TryGetValue(parent, out var list)) children[parent] = list = new List<SessionState>();
+                list.Add(s);
+            }
+            else
+            {
+                roots.Add(s);
+            }
+        }
+        var visited = new HashSet<string>();
+        void Flatten(SessionState s, int depth, List<SessionEntry> into)
+        {
+            if (!visited.Add(s.SessionId)) return;
+            into.Add(new SessionEntry(s, depth));
+            if (children.TryGetValue(s.SessionId, out var list))
+                foreach (var child in list) Flatten(child, depth + 1, into);
+        }
+        var trees = new List<(SessionState Root, List<SessionEntry> Entries)>();
+        foreach (var root in roots)
+        {
+            var entries = new List<SessionEntry>();
+            Flatten(root, 0, entries);
+            trees.Add((root, entries));
+        }
+        // A parent cycle has no root to reach it from: show those flat rather
+        // than dropping them
+        foreach (var s in sessions)
+        {
+            if (visited.Contains(s.SessionId)) continue;
+            var entries = new List<SessionEntry>();
+            Flatten(s, 0, entries);
+            trees.Add((s, entries));
+        }
+        return trees
+            .GroupBy(t => t.Root.Project ?? "—")
+            .Select(g => (Name: g.Key, Entries: g.SelectMany(t => t.Entries).ToList()))
+            .OrderBy(g => g.Name.ToLowerInvariant(), StringComparer.Ordinal)
+            .ToList();
     }
 }
