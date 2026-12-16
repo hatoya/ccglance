@@ -36,5 +36,5 @@ curl -sL "https://github.com/hatoya/ccglance/releases/download/$TAG/ccglance.zip
 ## cask設計のメモ
 
 - `auto_updates true`: アプリ内アップデーターが自前で `.app` を置き換えるため、`brew upgrade` の一括更新対象から外している（`--greedy` 指定時のみbrewが更新する）
-- `depends_on arch: :arm64`: リリースバイナリはarm64のみ（macos-14ランナーでビルド）
+- `depends_on arch: :arm64`: リリースバイナリはarm64のみ（macos-15ランナーでビルド）
 - hooks本体は `~/.claude/ccglance/hooks/` にコピーされて動くため、brewでアプリを削除してもhooksの実行は壊れない。`~/.claude/settings.json` の登録解除は `uninstall.js`（caveatsに案内あり）、データ削除は `brew uninstall --zap` が `~/.claude/ccglance` を削除する

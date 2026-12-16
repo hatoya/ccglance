@@ -179,8 +179,17 @@ function desktopStoreRoots() {
   return roots;
 }
 
-function desktopTitle(sessionId) {
+// A session started from a Claude project thread (claude.ai Projects, run on
+// this Mac through Remote Control) is recorded with
+// remoteControlSpawn.projectThreadChild and, until the Desktop app generates
+// a real title — often never — the same placeholder title as every other
+// thread's session. The placeholder is treated as no title at all, so the
+// thread's opening message can name the row instead (see projectThread).
+const PROJECT_THREAD_PLACEHOLDER = "Local session (from a project)";
+
+function desktopFacts(sessionId) {
   let best = null; // { title, mtime }
+  let projectThread = false;
   function walk(dir, depth) {
     let entries;
     try {
@@ -199,11 +208,16 @@ function desktopTitle(sessionId) {
         } catch {
           continue;
         }
+        if (!j || typeof j !== "object") continue;
         const ids = [j.cliSessionId, j.sessionId, j.id].filter(Boolean);
         const bridged = Array.isArray(j.bridgeSessionIds) ? j.bridgeSessionIds : [];
         if (!ids.includes(sessionId) && !bridged.includes(sessionId)) continue;
+        const spawn = j.remoteControlSpawn;
+        if (spawn && typeof spawn === "object" && spawn.projectThreadChild === true) {
+          projectThread = true;
+        }
         const t = cleanLabel(j.title);
-        if (t) {
+        if (t && t !== PROJECT_THREAD_PLACEHOLDER) {
           const mtime = fs.statSync(p).mtimeMs;
           if (!best || mtime > best.mtime) best = { title: t, mtime };
         }
@@ -211,7 +225,55 @@ function desktopTitle(sessionId) {
     }
   }
   for (const root of desktopStoreRoots()) walk(root, 0);
-  return best ? best.title : null;
+  return { title: best ? best.title : null, projectThread };
+}
+
+// What the transcript knows about a project-thread session. Every
+// conversation line of one carries projectsSession:true, and the first is the
+// relay that opened the thread: hearthRelayRows holds the user's own messages
+// and hearthRelayThreadTs the thread's id. The thread title itself is never
+// written to this machine, so the user's opening message stands in as the row
+// name. Only the head is read — the relay is the session's first turn.
+function projectThread(transcriptPath) {
+  if (!transcriptPath) return null;
+  let data;
+  try {
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      const buf = Buffer.alloc(64 * 1024);
+      data = buf.toString("utf8", 0, fs.readSync(fd, buf, 0, buf.length, 0));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  for (const line of data.split("\n")) {
+    if (!line.includes('"projectsSession"')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue; // truncated line at the chunk boundary
+    }
+    if (!obj || obj.projectsSession !== true) continue;
+    const found = { threadId: null, label: null };
+    const ts = obj.hearthRelayThreadTs;
+    if (typeof ts === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(ts)) found.threadId = ts;
+    const rows = Array.isArray(obj.hearthRelayRows) ? obj.hearthRelayRows : [];
+    // The user's own message names the row; any other row only when none does
+    const own = rows.filter((row) => row && row.author_kind === "owner");
+    for (const row of own.concat(rows)) {
+      const label = row && cronLabel(row.text);
+      if (label) {
+        found.label = label;
+        break;
+      }
+    }
+    // Later lines carry the flag but not the relay — the first one decides
+    return found;
+  }
+  return null;
 }
 
 // Transcript fallback (CLI sessions / SDK renames): custom title entries and
@@ -1108,15 +1170,25 @@ async function main() {
 
   // Refresh the session title on turn boundaries (skipped on every
   // PreToolUse/PostToolUse to stay fast). Resolved before taking the lock:
-  // desktopTitle walks a directory tree and sessionTitle reads up to 512KB,
+  // desktopFacts walks a directory tree and sessionTitle reads up to 512KB,
   // and neither needs the state file — holding the lock across them would
   // push concurrent hooks past LOCK_WAIT_MS into the unlocked fallback.
   const ev = input.hook_event_name;
   let title = null;
+  let thread = null; // set for a session started from a Claude project thread
+  let threadLabel = null;
   if (ev === "SessionStart" || ev === "UserPromptSubmit" || ev === "Stop" || ev === "Notification") {
     // Desktop store first (the title editable in Claude Desktop), then the
     // transcript (CLI / SDK renames), otherwise keep what we had.
-    title = desktopTitle(sessionId) || sessionTitle(input.transcript_path);
+    const facts = desktopFacts(sessionId);
+    title = facts.title || sessionTitle(input.transcript_path);
+    // The store flag covers a transcript that isn't written yet, the
+    // transcript a store file that isn't (or one in a format that moved)
+    const relay = facts.projectThread || !title ? projectThread(input.transcript_path) : null;
+    if (facts.projectThread || relay) {
+      thread = { threadId: relay ? relay.threadId : null };
+      if (!title && relay) threadLabel = relay.label;
+    }
   }
 
   await acquireLock(sessionId);
@@ -1161,7 +1233,18 @@ async function main() {
     }
     base.permissionMode = input.permission_mode;
   }
+  // An earlier version stored the placeholder as the title; without this the
+  // row would keep it until a real title or the relay turned up
+  if (base.title === PROJECT_THREAD_PLACEHOLDER) base.title = null;
   if (title) base.title = title;
+  // Only ever a stand-in: a title this run failed to resolve again (a store
+  // file caught mid-write, a rename scrolled out of the transcript window)
+  // must not flip back to the opening message
+  else if (threadLabel && !base.title) base.title = threadLabel;
+  if (thread) {
+    const known = base.projectThread && typeof base.projectThread === "object" ? base.projectThread : {};
+    base.projectThread = { threadId: thread.threadId || known.threadId || null };
+  }
   // Captured once per session (unwritten fields persist across events), which
   // also backfills sessions that predate this hook version. SessionStart
   // re-captures so a resumed session doesn't keep a stale host from a state

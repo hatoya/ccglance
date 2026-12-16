@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build-and-upload:
-    runs-on: macos-14
+    runs-on: macos-15
     # Generous: a brand-new Apple Developer account's first notarization can
     # be held for extended review.
     timeout-minutes: 60
