@@ -147,6 +147,7 @@ internal sealed class SessionRow : Grid
         Children.Add(_tree);
 
         _glyph = RowText.Glyph(Theme.Idle);
+        _glyph.HorizontalAlignment = HorizontalAlignment.Left;
         _glyph.Margin = new Thickness(8, 0, 0, 0);
         SetColumn(_glyph, 0);
         Children.Add(_glyph);
@@ -457,8 +458,8 @@ internal static class SessionTree
             Flatten(root, 0, entries);
             trees.Add((root, entries));
         }
-        // A parent cycle has no root to reach it from: show those flat rather
-        // than dropping them
+        // A parent cycle has no root to reach it from: start a tree at its
+        // first member rather than dropping them
         foreach (var s in sessions)
         {
             if (visited.Contains(s.SessionId)) continue;

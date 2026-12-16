@@ -138,7 +138,7 @@ Panel label: `description`, else `type`, else `agent`.
 | `kind` | `"monitor"` \| `"cron"` | Monitor rows and scheduled prompts (`CronCreate`) only. |
 | `fireAt` | number | Cron rows only. Next scheduled fire time; the hook advances it for recurring jobs. |
 | `recurring` | boolean | Cron rows only. |
-| `cronId`, `cronExpr` | string | Cron rows only. Hook bookkeeping. |
+| `cronId`, `cronExpr`, `durable` | string, string, boolean | Cron rows only. Hook bookkeeping. |
 | `monitorId` | string | Monitor rows only. |
 | `expiresAt` | number \| null | Monitor rows only. The hook drops the row once this passes. |
 

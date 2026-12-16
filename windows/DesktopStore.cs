@@ -299,7 +299,8 @@ internal static class DesktopStore
     // to sessions that can change on screen: a PR icon to hide, a name still
     // missing, or a parent not resolved to a session on the panel. The hook
     // records no Desktop host marker on Windows, so the last case covers every
-    // session whenever a Desktop store exists; without one nothing is walked.
+    // session whenever a Desktop store exists (FileSystemWatcher has no initial
+    // callback, so this is the only startup walk); without one nothing is walked.
     // Delayed past the watcher's first callback for the same files
     public static void SweepAtLaunch()
     {
