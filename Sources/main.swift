@@ -2332,19 +2332,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showPanel() {
         panelHidden = false
         UserDefaults.standard.set(false, forKey: hiddenKey)
-        if let item = statusItem {
-            NSStatusBar.system.removeStatusItem(item)
-            statusItem = nil
-        }
+        statusItem?.isVisible = false
+        lastSignature = ""  // rebuild rows; hover state went stale while ordered out
         tick()  // layout was skipped while hidden
         moveOnScreenIfNeeded()  // displays may have changed against the stale height
         panel.orderFrontRegardless()
     }
 
-    /// Menu bar crab, present only while the panel is hidden; clicking it
+    /// Menu bar crab, visible only while the panel is hidden; clicking it
     /// brings the panel back without activating the app.
     private func showStatusItem() {
-        guard statusItem == nil else { return }
+        // Kept and toggled rather than removed: removal drops the autosaved position
+        if let item = statusItem {
+            item.isVisible = true
+            return
+        }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.autosaveName = "ccglance"  // keep a Cmd-dragged position across hides
         if let button = item.button {
@@ -2354,6 +2356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.target = self
             button.action = #selector(showPanel)
         }
+        item.isVisible = true  // a persisted hidden state would otherwise stick
         statusItem = item
     }
 
