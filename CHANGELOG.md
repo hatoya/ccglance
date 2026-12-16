@@ -2,6 +2,11 @@
 
 Release notes list only what changed since the previous release.
 
+## v1.23.0
+
+- The panel can now be hidden. "Hide panel" in the right-click menu orders the panel out and puts a crab icon in the menu bar; clicking the crab brings the panel back where it was without taking focus. The icon is a template image, so it is white in dark mode and black in light mode, and it is only visible while the panel is hidden. The hidden state is saved as `ccglancePanelHidden`, so it survives a relaunch and an automatic update. Opening the app again (Finder, Spotlight, `open`) also restores the panel, as a way back when the notch pushes the menu bar item out of sight. While hidden, the 0.1s tick skips all view work; session loading, PR refresh and the other background work continue, so the panel is current the moment it returns
+- Release builds now run on the `macos-15` runner
+
 ## v1.22.0
 
 - Sessions that a Claude project thread starts on this Mac (through Remote Control) are now named after the message that opened the thread. Claude Desktop gives every such session the same `Local session (from a project)` title until it generates a real one, which often never happens, so several threads running in one folder were indistinguishable on the panel. The placeholder is now treated as no title at all: the hook recognises these sessions from the Desktop store's `remoteControlSpawn.projectThreadChild` and from the transcript's `projectsSession` lines, records `projectThread` on the state file, and takes the user's opening message from the relay that started the thread as the row name. A title Claude Desktop generates later replaces it, and a title already resolved is never swapped back for the opening message. Until the hook has seen the relay the row reads `Project thread`, which also covers state files where an older hook stored the placeholder. The thread's own title is never written to the Mac, so it cannot be shown; ordinary Remote Control sessions are unaffected, and threads that run in the cloud never reach this Mac's hooks
