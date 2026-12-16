@@ -4,7 +4,7 @@ Release notes list only what changed since the previous release.
 
 ## v1.23.0
 
-- The panel can now be hidden. "Hide panel" in the right-click menu orders the panel out and puts a crab icon in the menu bar; clicking the crab brings the panel back at the same position and size without taking focus. The icon is a template image, so it is white in dark mode and black in light mode, and it is only visible while the panel is hidden. The hidden state is saved as `ccglancePanelHidden`, so it survives a relaunch and an automatic update. Opening the app again (Finder, Spotlight, `open`) also restores the panel, as a way back when the notch pushes the menu bar item out of sight. While hidden, the 0.1s tick skips all view work; session loading, PR refresh and the other background work continue, so the panel is current the moment it returns
+- The panel can now be hidden. "Hide panel" in the right-click menu orders the panel out and puts a crab icon in the menu bar; clicking the crab brings the panel back where it was without taking focus. The icon is a template image, so it is white in dark mode and black in light mode, and it is only visible while the panel is hidden. The hidden state is saved as `ccglancePanelHidden`, so it survives a relaunch and an automatic update. Opening the app again (Finder, Spotlight, `open`) also restores the panel, as a way back when the notch pushes the menu bar item out of sight. While hidden, the 0.1s tick skips all view work; session loading, PR refresh and the other background work continue, so the panel is current the moment it returns
 - Release builds now run on the `macos-15` runner
 
 ## v1.22.0
